@@ -6,7 +6,9 @@
 //   - Assinaturas ativas no mês: contam mesmo sem ter sido bipadas como pagas.
 //     Só são puladas quando o status do mês for `ignored` ou `postponed`.
 //     Se houver `amountSnapshot` (valor diferente foi pago naquele mês), ele
-//     tem prioridade sobre o `amount` padrão da assinatura.
+//     tem prioridade sobre o `amount` padrão da assinatura. Se existir uma
+//     transação com ID `sub-<id>-<mês>` (item editado no Fluxo), ela substitui
+//     a assinatura naquele mês.
 //   - Ledger: paidBy='friend' vira Dívidas (saída); paidBy='me' vira Créditos
 //     (entrada). Independente de status.
 //   - VaultMovements `AJUSTE_MANUAL`: depósitos viram Cofre (reserve), retiradas
@@ -54,9 +56,12 @@ export const aggregateByCategoryForMonth = ({
       else if (t.type === 'RESERVE') bucket.reserve += t.value;
     });
 
-  // Assinaturas válidas pro mês
+  // Assinaturas válidas pro mês. Se o item do mês foi editado no Fluxo, a
+  // transação real (mesmo ID) já entrou acima e substitui a assinatura.
+  const txIds = new Set(transactions.map((t) => t.id));
   subscriptions.forEach((sub) => {
     if (!sub.isActive) return;
+    if (txIds.has(`sub-${sub.id}-${month}`)) return;
     const startMonth = sub.startDate?.slice(0, 7);
     const endMonth = sub.endDate?.slice(0, 7);
     const hasIndefiniteEndDate = sub.hasIndefiniteEndDate ?? !sub.endDate;

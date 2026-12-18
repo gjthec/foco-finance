@@ -12,7 +12,7 @@
 // Todos esses helpers retornam objetos compatíveis com `Transaction` (campos
 // principais) + flags discriminadoras (`isLedgerSummary`, `isVaultMovement`).
 
-import { Ledger, Subscription, TransactionType, Vault, VaultMovement } from '../types';
+import { Ledger, Subscription, SubscriptionMonthStatus, TransactionType, Vault, VaultMovement } from '../types';
 
 // ---------------------------------------------------------------------------
 // Assinaturas recorrentes
@@ -34,13 +34,27 @@ const getMonthDate = (month: string): Date => {
   return new Date(y, m - 1, 1);
 };
 
+// ID do item gerado de uma assinatura num mês. Quando o usuário edita esse
+// item no Fluxo, a transação real é salva com esse mesmo ID e passa a valer
+// como ajuste do mês (o item gerado deixa de aparecer).
+export const recurringItemId = (subscriptionId: string, month: string) => `sub-${subscriptionId}-${month}`;
+
 export const generateRecurringSubscriptionItems = (
   subscriptions: Subscription[],
   selectedMonth: string,
+  overrideIds: Set<string> = new Set(),
+  statuses: SubscriptionMonthStatus[] = [],
 ): RecurringItem[] => {
   const targetMonthDate = getMonthDate(selectedMonth);
   return subscriptions.flatMap((subscription) => {
     if (!subscription.isActive) return [];
+    if (overrideIds.has(recurringItemId(subscription.id, selectedMonth))) return [];
+    const skipped = statuses.some((s) =>
+      s.subscriptionId === subscription.id &&
+      s.competence === selectedMonth &&
+      (s.status === 'ignored' || s.status === 'postponed'),
+    );
+    if (skipped) return [];
     const startMonth = subscription.startDate.slice(0, 7);
     const endMonth = subscription.endDate?.slice(0, 7);
     const hasIndefiniteEndDate = subscription.hasIndefiniteEndDate ?? !subscription.endDate;
@@ -51,7 +65,7 @@ export const generateRecurringSubscriptionItems = (
     const day = Math.min(subscription.dueDay, daysInMonth);
     const competenceDate = `${selectedMonth}-${String(day).padStart(2, '0')}`;
     return [{
-      id: `sub-${subscription.id}-${selectedMonth}`,
+      id: recurringItemId(subscription.id, selectedMonth),
       date: competenceDate,
       type: subscription.type,
       value: subscription.amount,

@@ -8,7 +8,7 @@ import ConfirmDialog from '../components/ConfirmDialog';
 import MonthSelect from '../components/MonthSelect';
 import { useNavigate } from 'react-router-dom';
 import { formatBRL } from '../lib/format';
-import { generateRecurringSubscriptionItems, synthesizeLedgerRows, synthesizeVaultMovementItems } from '../lib/dashboardSynthesis';
+import { generateRecurringSubscriptionItems, recurringItemId, synthesizeLedgerRows, synthesizeVaultMovementItems } from '../lib/dashboardSynthesis';
 
 const Dashboard: React.FC = () => {
   const navigate = useNavigate();
@@ -23,7 +23,7 @@ const Dashboard: React.FC = () => {
   const [editingTx, setEditingTx] = useState<Transaction | undefined>();
   const [isLoading, setIsLoading] = useState(true);
   
-  const [confirmDelete, setConfirmDelete] = useState<{ isOpen: boolean; id: string | null; kind: 'tx' | 'vaultMovement' }>({ isOpen: false, id: null, kind: 'tx' });
+  const [confirmDelete, setConfirmDelete] = useState<{ isOpen: boolean; id: string | null; kind: 'tx' | 'vaultMovement' | 'recurring'; subscriptionId?: string }>({ isOpen: false, id: null, kind: 'tx' });
   
   const [selectedMonth, setSelectedMonth] = useState(new Date().toISOString().slice(0, 7));
   const [searchTerm, setSearchTerm] = useState('');
@@ -96,14 +96,43 @@ const Dashboard: React.FC = () => {
   };
 
   const generateRecurringItems = useMemo(
-    () => generateRecurringSubscriptionItems(subscriptions, selectedMonth),
-    [subscriptions, selectedMonth],
+    () => generateRecurringSubscriptionItems(
+      subscriptions,
+      selectedMonth,
+      new Set(transactions.map((t) => t.id)),
+      subscriptionMonthStatuses,
+    ),
+    [subscriptions, selectedMonth, transactions, subscriptionMonthStatuses],
   );
 
   const executeDelete = async () => {
     const id = confirmDelete.id;
     const kind = confirmDelete.kind;
     if (!id) return;
+
+    // Item de assinatura: remove só deste mês (marca como ignorado e apaga o
+    // ajuste do mês, se houver). A assinatura continua nos outros meses.
+    if (kind === 'recurring' && confirmDelete.subscriptionId) {
+      const subscriptionId = confirmDelete.subscriptionId;
+      const month = selectedMonth;
+      const existingStatus = subscriptionMonthStatuses.find((s) => s.subscriptionId === subscriptionId && s.competence === month);
+      const status: SubscriptionMonthStatus = {
+        ...existingStatus,
+        id: existingStatus?.id || `sub-status-${subscriptionId}-${month}`,
+        subscriptionId,
+        competence: month,
+        status: 'ignored',
+        updatedAt: Date.now(),
+      };
+      try {
+        await storage.saveSubscriptionMonthStatus(status);
+        if (transactions.some((t) => t.id === id)) await storage.deleteTransaction(id);
+        await loadData();
+      } catch (e) {
+        console.error('Erro ao remover assinatura do mês', e);
+      }
+      return;
+    }
 
     if (kind === 'vaultMovement') {
       try {
@@ -139,6 +168,13 @@ const Dashboard: React.FC = () => {
 
 
   const getSelectedMonthKey = (selectedDate: string) => selectedDate.slice(0, 7);
+
+  // Assinatura dona da linha: item gerado (subscriptionId) ou ajuste do mês
+  // salvo como transação com o mesmo ID do item gerado.
+  const getRowSubscriptionId = (tx: any): string | undefined => {
+    if (tx.subscriptionId) return tx.subscriptionId;
+    return subscriptions.find((s) => recurringItemId(s.id, selectedMonth) === tx.id)?.id;
+  };
 
   const isExpenseItem = (transaction: any) => transaction.type === 'EXPENSE' && !('isLedgerSummary' in transaction);
 
@@ -348,6 +384,7 @@ const Dashboard: React.FC = () => {
             const isCofreItem = isVaultMov || tx.type === 'RESERVE';
             const isRecurring = isRecurringExpense(tx);
             const isPaid = isItemPaid(tx, getSelectedMonthKey(selectedMonth));
+            const rowSubscriptionId = isLedger || isVaultMov ? undefined : getRowSubscriptionId(tx);
             
             return (
               <div 
@@ -449,16 +486,26 @@ const Dashboard: React.FC = () => {
                     </>
                   ) : (
                     <>
-                      {!isRecurring && (
-                        <>
-                          <button onClick={() => { setEditingTx(tx); setIsModalOpen(true); }} className="p-3 text-gray-400 hover:text-indigo-600 active:bg-gray-100 dark:active:bg-slate-800 rounded-xl transition-colors">
-                            <Edit2 size={20} />
-                          </button>
-                          <button onClick={() => setConfirmDelete({ isOpen: true, id: tx.id, kind: 'tx' })} className="p-3 text-gray-400 hover:text-rose-600 active:bg-rose-50 rounded-xl transition-colors">
-                            <Trash2 size={20} />
-                          </button>
-                        </>
-                      )}
+                      <button
+                        onClick={() => {
+                          const { isRecurring: _r, subscriptionId: _s, ...rest } = tx as any;
+                          setEditingTx({ ...rest, paid: rest.paid ?? (tx.type === 'EXPENSE' ? isPaid : undefined) });
+                          setIsModalOpen(true);
+                        }}
+                        title={rowSubscriptionId ? 'Editar só este mês' : 'Editar'}
+                        className="p-3 text-gray-400 hover:text-indigo-600 active:bg-gray-100 dark:active:bg-slate-800 rounded-xl transition-colors"
+                      >
+                        <Edit2 size={20} />
+                      </button>
+                      <button
+                        onClick={() => setConfirmDelete(rowSubscriptionId
+                          ? { isOpen: true, id: tx.id, kind: 'recurring', subscriptionId: rowSubscriptionId }
+                          : { isOpen: true, id: tx.id, kind: 'tx' })}
+                        title={rowSubscriptionId ? 'Remover só deste mês' : 'Excluir'}
+                        className="p-3 text-gray-400 hover:text-rose-600 active:bg-rose-50 rounded-xl transition-colors"
+                      >
+                        <Trash2 size={20} />
+                      </button>
                     </>
                   )}
                 </div>
@@ -474,10 +521,12 @@ const Dashboard: React.FC = () => {
         isOpen={confirmDelete.isOpen}
         onClose={() => setConfirmDelete({ isOpen: false, id: null, kind: 'tx' })}
         onConfirm={executeDelete}
-        title={confirmDelete.kind === 'vaultMovement' ? 'Remover movimento de cofre' : 'Excluir Registro'}
+        title={confirmDelete.kind === 'vaultMovement' ? 'Remover movimento de cofre' : confirmDelete.kind === 'recurring' ? 'Remover deste mês' : 'Excluir Registro'}
         message={confirmDelete.kind === 'vaultMovement'
           ? 'Remover este movimento? O saldo do cofre será revertido automaticamente.'
-          : 'Tem certeza que deseja remover este lançamento? Esta ação não pode ser desfeita.'}
+          : confirmDelete.kind === 'recurring'
+            ? 'Remover este recorrente só deste mês? Ele continua nos outros meses. Pra mudar todos os meses, edite em Assinaturas.'
+            : 'Tem certeza que deseja remover este lançamento? Esta ação não pode ser desfeita.'}
         confirmLabel="Sim, Excluir"
       />
     </div>
